@@ -851,16 +851,13 @@ async def test_jumpstarter_internal_mcp_error_is_not_a_success_short_circuit():
             ),
         )
 
-    assert exc_info.value.retry_classification == "intentional_agent_retry"
+    assert exc_info.value.retry_classification == "request_rejected"
     assert [event.lifecycle.state for event in client.audit_events] == [
         LifecycleState.REQUEST_SENT,
         LifecycleState.FAILED,
     ]
     assert len(client.audit_events) == 2
-    assert (
-        client.audit_events[-1].lifecycle.retry_kind
-        == RetryKind.INTENTIONAL_AGENT_RETRY
-    )
+    assert client.audit_events[-1].lifecycle.retry_kind == RetryKind.REQUEST_REJECTED
     assert session.call_tool.await_count == 1
 
 
@@ -2449,7 +2446,7 @@ async def test_client_records_retry_failure_and_disconnect_boundaries():
 
     with pytest.raises(MCPToolCallError) as exc_info:
         await client.call_tool("tool", {}, TraceContext(ticket_id="PERF-1"))
-    assert exc_info.value.retry_classification == "intentional_agent_retry"
+    assert exc_info.value.retry_classification == "request_rejected"
     assert [event.lifecycle.state for event in client.audit_events] == [
         LifecycleState.REQUEST_SENT,
         LifecycleState.FAILED,
@@ -2770,3 +2767,47 @@ def test_every_local_fastmcp_server_uses_the_shared_factory():
 
 def test_pinned_sdk_exposes_the_audited_mcp_contract():
     assert_fastmcp_audit_compatibility()
+
+
+@pytest.mark.asyncio
+async def test_jumpstarter_caller_cancellation_message_is_preserved():
+    reconnect_started = asyncio.Event()
+
+    async def block_reconnect(*args, **kwargs):
+        reconnect_started.set()
+        await asyncio.Event().wait()
+
+    client = AgentMCPClient()
+    client._tool_routing["jmp_connect"] = "jumpstarter"
+    client._servers["jumpstarter"] = _ServerConnection(
+        name="jumpstarter",
+        session=None,
+        transport="stdio",
+        session_id="session-1",
+        ticket_id="PERF-1",
+        _connect_params=_ConnectParams(
+            command="mcp-server",
+            args=["--api-token=secret"],
+            env={},
+            ticket_id="PERF-1",
+            agent_id="benchmark-agent",
+        ),
+    )
+    client.pre_call_hook = _JmpCallHook(client).pre_call
+
+    with patch.object(client, "connect_command", side_effect=block_reconnect):
+        task = asyncio.create_task(
+            client.call_tool(
+                "jmp_connect",
+                {"lease_id": "lease-1"},
+                TraceContext(ticket_id="PERF-1"),
+            )
+        )
+        await reconnect_started.wait()
+        task.cancel("operator abort")
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await task
+
+    assert "operator abort" in str(exc_info.value)
+    assert getattr(exc_info.value, "mcp_audit_recorded", False) is True

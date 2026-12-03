@@ -8,13 +8,19 @@ durable-operation semantics before dispatching to this adapter.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from agents.mcp_client import AgentMCPClient
+from agents.mcp_client import (
+    AgentMCPClient,
+    MCPToolCallError,
+    _exception_leaf_text,
+    _exception_leaves,
+)
 from providers.tracing import TraceContext, current_trace_context
 
 
@@ -242,6 +248,10 @@ class CrucibleMCPAdapter:
         override = overrides.get(self.controller, {})
         return override if isinstance(override, dict) else {}
 
+    def trust(self) -> bool:
+        """Whether the configured MCP endpoint disables TLS verification."""
+        return self._trust()
+
     def endpoint(self) -> str:
         override = self._controller_override()
         configured_url = override.get("url")
@@ -272,6 +282,10 @@ class CrucibleMCPAdapter:
             )
         return trust
 
+    async def bearer_token(self) -> str:
+        """Return the controller bearer token for independent service probes."""
+        return await self._resolve_token()
+
     async def _resolve_token(self) -> str:
         if self._secrets_provider is None:
             from agents.server_utils import build_secrets_provider
@@ -297,6 +311,10 @@ class CrucibleMCPAdapter:
             name=self.SERVER_NAME,
             headers={"Authorization": f"Bearer {token}"},
             timeout=self._settings.timeout_seconds,
+            # The SSE read timeout defaults to 300s; bound it to the
+            # configured per-request timeout so a blackholed controller
+            # cannot stall the preflight while it holds the operation lease.
+            sse_read_timeout=self._settings.timeout_seconds,
             trust=self._trust(),
         )
         try:
@@ -305,34 +323,40 @@ class CrucibleMCPAdapter:
                 self.RESOURCE_URI_PREFIXES,
             )
             raw_info = await self._client.call_tool("crucible_info", {})
-            info = json.loads(raw_info)
-        except (TypeError, json.JSONDecodeError) as exc:
-            await self._client.disconnect()
-            raise CrucibleMCPError(
-                "invalid_contract_response",
-                "Crucible MCP contract information is not valid JSON",
-            ) from exc
-        except Exception:
-            await self._client.disconnect()
-            raise
-        try:
-            if not isinstance(info, dict):
-                raise CrucibleMCPError(
-                    "invalid_contract_response",
-                    "Crucible MCP contract information is invalid",
-                )
-            contract_version = str(info.get("mcp_contract_version", ""))
-            execution_supported = info.get("execution_supported")
-            if contract_version != "3" or execution_supported is not True:
-                raise CrucibleMCPError(
-                    "unsupported_controller",
-                    "The Crucible controller does not support MCP contract v3 execution",
-                )
+            info = self._validate_contract_info(raw_info)
         except Exception:
             await self._client.disconnect()
             raise
         self.contract_info = info
         self._connected = True
+
+    def _validate_contract_info(self, raw_info: str) -> dict[str, Any]:
+        """Parse and enforce the contract-v3 probe response.
+
+        Shared by ``connect`` and ``health_check`` so a cached connection
+        that starts returning a downgraded or malformed contract is
+        detected, not just a dead one (#1425).
+        """
+        try:
+            info = json.loads(raw_info)
+        except (TypeError, json.JSONDecodeError) as exc:
+            raise CrucibleMCPError(
+                "invalid_contract_response",
+                "Crucible MCP contract information is not valid JSON",
+            ) from exc
+        if not isinstance(info, dict):
+            raise CrucibleMCPError(
+                "invalid_contract_response",
+                "Crucible MCP contract information is invalid",
+            )
+        contract_version = str(info.get("mcp_contract_version", ""))
+        execution_supported = info.get("execution_supported")
+        if contract_version != "3" or execution_supported is not True:
+            raise CrucibleMCPError(
+                "unsupported_controller",
+                "The Crucible controller does not support MCP contract v3 execution",
+            )
+        return info
 
     def _require_client(self) -> AgentMCPClient:
         if self._client is None or not self._connected:
@@ -342,16 +366,105 @@ class CrucibleMCPAdapter:
             )
         return self._client
 
+    def _connect_error_classification(self, exc: BaseException) -> str:
+        """Distinguish an unreachable endpoint from an answered rejection."""
+        from httpx import HTTPStatusError, TransportError
+
+        leaves = _exception_leaves(exc)
+        statuses = [
+            leaf.response.status_code
+            for leaf in leaves
+            if isinstance(leaf, HTTPStatusError)
+        ]
+        if statuses:
+            if any(status in {408, 425} or status >= 500 for status in statuses):
+                return "ambiguous_after_send"
+            if any(400 <= status < 500 for status in statuses):
+                return "request_rejected"
+        if any(
+            isinstance(leaf, (ConnectionError, OSError, TimeoutError, TransportError))
+            for leaf in leaves
+        ):
+            return "service_unavailable"
+        return "ambiguous_after_send"
+
+    def _redact_error_text(self, text: str) -> str:
+        try:
+            from providers.redaction import get_shared_redactor
+
+            return get_shared_redactor().redact_string(
+                self.ticket_id or "unscoped", text
+            )
+        except Exception:
+            return "[REDACTED:redaction_unavailable]"
+
+    async def _ensure_connected(self) -> None:
+        """Connect on first use and surface transport init as one leaf cause."""
+        if self._connected:
+            return
+        try:
+            await self.connect()
+        except (CrucibleMCPError, MCPToolCallError):
+            raise
+        except Exception as exc:
+            raise MCPToolCallError(
+                self._redact_error_text(_exception_leaf_text(exc)),
+                self._connect_error_classification(exc),
+            ) from exc
+
+    async def health_check(self) -> None:
+        """Call ``crucible_info`` regardless of cached connection state.
+
+        A cached connection can be stale — the controller service may have
+        been stopped after an earlier successful connect (#1425: a
+        ``crucible update`` stopped crucible-mcp-server while the agent
+        held an established connection). This check actually round-trips
+        the contract probe, discarding a connection that no longer works
+        before reconnecting, so callers can distinguish a stopped service
+        from a healthy one.
+        """
+        if self._client is not None and self._connected:
+            try:
+                raw_info = await asyncio.wait_for(
+                    self._client.call_tool("crucible_info", {}),
+                    timeout=self._settings.timeout_seconds,
+                )
+                self.contract_info = self._validate_contract_info(raw_info)
+                return
+            except Exception:
+                # The cached connection is dead or the contract has
+                # changed; discard it and reconnect fresh.
+                self._connected = False
+                try:
+                    await self._client.disconnect()
+                except Exception:
+                    pass
+        await self._ensure_connected()
+
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> str:
         """Call one Crucible MCP tool through the private client."""
-        if not self._connected:
-            await self.connect()
+        await self._ensure_connected()
         client = self._require_client()
-        return await client.call_tool(
-            name,
-            arguments,
-            trace_context=self._trace_context(),
-        )
+        try:
+            return await client.call_tool(
+                name,
+                arguments,
+                trace_context=self._trace_context(),
+            )
+        except MCPToolCallError as exc:
+            self._connected = False
+            if exc.retry_classification not in {
+                "service_unavailable",
+                "transport_before_send",
+            }:
+                raise
+            await self._ensure_connected()
+            client = self._require_client()
+            return await client.call_tool(
+                name,
+                arguments,
+                trace_context=self._trace_context(),
+            )
 
     async def list_userenvs(self) -> dict[str, Any]:
         """Return Crucible userenvs from the controller MCP server."""
@@ -375,15 +488,13 @@ class CrucibleMCPAdapter:
 
     async def list_resources(self) -> list[dict[str, Any]]:
         """List Crucible MCP resources through the audited client API."""
-        if not self._connected:
-            await self.connect()
+        await self._ensure_connected()
         client = self._require_client()
         return await client.list_resources(self.SERVER_NAME)
 
     async def read_resource(self, uri: str) -> str:
         """Read one scoped Crucible MCP resource."""
-        if not self._connected:
-            await self.connect()
+        await self._ensure_connected()
         client = self._require_client()
         return await client.read_resource(self.SERVER_NAME, uri)
 

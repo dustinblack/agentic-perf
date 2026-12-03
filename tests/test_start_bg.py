@@ -1481,6 +1481,90 @@ def test_lock_cleanup_refuses_live_replacement_owner(tmp_path: Path) -> None:
         process.wait(timeout=5)
 
 
+def _process_exited(pid: int) -> bool:
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except (OSError, IndexError):
+        return True
+    return fields[0] in {"Z", "X"}
+
+
+def _kill_test_pid(pid: int) -> None:
+    if pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _replacement_spawning_orchestrator(path: Path) -> None:
+    """Write an orchestrator holder that spawns one locked replacement on SIGTERM."""
+    code = """
+import fcntl, os, signal, subprocess, sys, time
+from pathlib import Path
+
+home = Path(os.environ["AGENTIC_PERF_HOME"])
+lock_path = home / "orchestrator.pid"
+replacement_pid_file = home / "orchestrator-replacement"
+replacement_locked = home / "orchestrator-replacement-locked"
+
+replacement_code = '''
+import fcntl, os, sys, time
+from pathlib import Path
+
+lock_path, home = sys.argv[1], Path(sys.argv[2])
+fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.ftruncate(fd, 0)
+os.write(fd, str(os.getpid()).encode())
+os.fsync(fd)
+(home / "orchestrator-replacement-locked").write_text(str(os.getpid()))
+time.sleep(600)
+'''
+
+python_executable = os.readlink("/proc/self/exe")
+lock = open(lock_path, "a+")
+fcntl.flock(lock, fcntl.LOCK_EX)
+lock.seek(0)
+lock.truncate()
+lock.write(str(os.getpid()))
+lock.flush()
+os.fsync(lock.fileno())
+
+
+def handle_term(signum, frame):
+    if not replacement_pid_file.exists():
+        process = subprocess.Popen(
+            ["python3 -m orchestrator.main", "-c", replacement_code,
+             str(lock_path), str(home)],
+            executable=python_executable,
+            start_new_session=True,
+            close_fds=True,
+        )
+        replacement_pid_file.write_text(f"{process.pid}\\n")
+        # Release the lock so the replacement can take it before we exit.
+        lock.close()
+        deadline = time.monotonic() + 1
+        while not replacement_locked.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+    raise SystemExit(0)
+
+
+signal.signal(signal.SIGTERM, handle_term)
+time.sleep(600)
+"""
+    script = textwrap.dedent(
+        f"""\
+        #!/usr/bin/env bash
+        exec -a {shlex.quote("python3 -m orchestrator.main")} \\
+            {shlex.quote(sys.executable)} -c {shlex.quote(code)} "$@"
+        """
+    ).lstrip()
+    path.write_text(script)
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+
+
 def test_fresh_start_waits_for_lock_creation(tmp_path: Path) -> None:
     """A new process may exist briefly before it creates its persistence lock."""
     home = tmp_path / "home"
@@ -1563,7 +1647,7 @@ exec \"$@\"
             "PATH": f"{fake_bin}:{env['PATH']}",
             "TEST_STORE_ID": store_id,
             "START_BG_STORE_TIMEOUT": "2",
-            "START_BG_ORCH_TIMEOUT": "2",
+            "START_BG_ORCH_TIMEOUT": "6",
         }
     )
 
@@ -1609,6 +1693,122 @@ exec \"$@\"
     assert "State store:  STOPPED" in status.stdout
     assert "Orchestrator: STOPPED" in status.stdout
     assert int((home / "lease-query-count").read_text()) >= 4
+
+
+def test_stop_terminates_replacement_orchestrator(tmp_path: Path) -> None:
+    """stop keeps going when a replacement orchestrator takes the lock mid-stop."""
+    home = tmp_path / "home"
+    (home / "logs").mkdir(parents=True)
+    (home / "secrets").mkdir()
+    store_id = str(uuid.uuid4())
+    (home / "state-store.id").write_text(store_id + "\n")
+    (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text(
+        f"#!/usr/bin/env bash\n{_FAKE_LEASE_RESPONSE}"
+        'if [[ "$*" == *"/control/orchestrator-lease"* ]]; then\n'
+        '  pid_file="$AGENTIC_PERF_HOME/orchestrator.pid"\n'
+        '  if [ -f "$pid_file" ]; then\n'
+        '    pid="$(tr -d \'[:space:]\' < "$pid_file")"\n'
+        '    lease_response "$pid"\n'
+        "  else\n"
+        "    printf '{\"lease\":null}\\n'\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'exec 9>>"$AGENTIC_PERF_HOME/state-store.lock"\n'
+        "if flock -n 9; then flock -u 9; exit 7; fi\n"
+        f"printf '%s\\n' '{{\"store_id\":\"{store_id}\"}}'\n"
+    )
+    curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
+    store_holder = tmp_path / "store-holder"
+    _holder(
+        store_holder,
+        role="store",
+        lock_path=home / "state-store.lock",
+        store_id=store_id,
+    )
+    orchestrator_holder = tmp_path / "spawning-orchestrator"
+    _replacement_spawning_orchestrator(orchestrator_holder)
+    nohup = fake_bin / "nohup"
+    nohup.write_text(
+        f"""#!/usr/bin/env bash
+if [ "$1" = python3 ] && [ "$2" = -m ] && [ "$3" = uvicorn ]; then
+    exec {store_holder} "$AGENTIC_PERF_HOME/state-store.lock" "$TEST_STORE_ID"
+elif [ "$1" = python3 ] && [ "$2" = -m ] && [ "$3" = orchestrator.main ]; then
+    exec {orchestrator_holder} "$AGENTIC_PERF_HOME/orchestrator.pid"
+fi
+exec "$@"
+"""
+    )
+    nohup.chmod(nohup.stat().st_mode | stat.S_IXUSR)
+    env = os.environ.copy()
+    env.update(
+        {
+            "AGENTIC_PERF_HOME": str(home),
+            "PATH": f"{fake_bin}:{env['PATH']}",
+            "TEST_STORE_ID": store_id,
+            "START_BG_STORE_TIMEOUT": "2",
+            "START_BG_ORCH_TIMEOUT": "2",
+            "START_BG_STOP_TIMEOUT": "2",
+        }
+    )
+
+    def run_launcher(command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(SCRIPT), command],
+            cwd=REPO,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=20,
+        )
+
+    pids: list[int] = []
+    try:
+        started = run_launcher("start")
+        assert started.returncode == 0, started.stdout + started.stderr
+        assert "Orchestrator started" in started.stdout
+        pids.append(int((home / "orchestrator.pid").read_text()))
+
+        began = time.monotonic()
+        stopped = run_launcher("stop")
+        elapsed = time.monotonic() - began
+        assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+        assert "Services stopped" in stopped.stdout
+        assert "Replacement orchestrator" in stopped.stdout
+        assert elapsed < 20
+
+        replacement_pid_file = home / "orchestrator-replacement"
+        assert replacement_pid_file.exists(), stopped.stdout + stopped.stderr
+        replacement_pid = int(replacement_pid_file.read_text())
+        pids.append(replacement_pid)
+        assert (home / "orchestrator-replacement-locked").exists()
+        assert _process_exited(replacement_pid)
+        assert (home / "orchestrator.pid").read_text().strip() == ""
+
+        again = run_launcher("stop")
+        assert again.returncode == 0, again.stdout + again.stderr
+        assert "Orchestrator already stopped" in again.stdout
+
+        status = run_launcher("status")
+        assert status.returncode == 0, status.stdout + status.stderr
+        assert "Orchestrator: STOPPED" in status.stdout
+    finally:
+        for lock_name in ("orchestrator.pid", "orchestrator-supervisor.lock"):
+            try:
+                pids.append(int((home / lock_name).read_text().strip()))
+            except (OSError, ValueError):
+                pass
+        try:
+            pids.append(int(json.loads((home / "state-store.lock").read_text())["pid"]))
+        except (OSError, TypeError, KeyError, ValueError, json.JSONDecodeError):
+            pass
+        for pid in pids:
+            _kill_test_pid(pid)
 
 
 def test_orchestrator_watchdog_waits_for_lease_acquisition(tmp_path: Path) -> None:
@@ -1679,8 +1879,8 @@ def test_orchestrator_watchdog_waits_for_lease_acquisition(tmp_path: Path) -> No
         {
             "AGENTIC_PERF_HOME": str(home),
             "PATH": f"{fake_bin}:{env['PATH']}",
-            "START_BG_ORCH_TIMEOUT": "2",
-            "START_BG_ORCH_LEASE_TIMEOUT": "2",
+            "START_BG_ORCH_TIMEOUT": "6",
+            "START_BG_ORCH_LEASE_TIMEOUT": "3",
             "START_BG_MAX_START_TIMEOUT": "1",
         }
     )
@@ -1880,7 +2080,7 @@ time.sleep(5)
         {
             "AGENTIC_PERF_HOME": str(home),
             "PATH": f"{fake_bin}:{env['PATH']}",
-            "START_BG_ORCH_TIMEOUT": "2",
+            "START_BG_ORCH_TIMEOUT": "6",
             "START_BG_ORCH_LEASE_TIMEOUT": "2",
         }
     )
@@ -2160,3 +2360,153 @@ esac
     finally:
         orch_process.kill()
         subprocess.run([str(SCRIPT), "stop"], cwd=REPO, env=env, check=False)
+
+
+def test_restart_waits_for_supervisor_lock_ownership(tmp_path: Path) -> None:
+    """#1399: restart must not report success before the replacement
+    supervisor owns its lock — a stop issued in that window would skip the
+    supervisor, and the late supervisor would relaunch an orchestrator the
+    user believes was stopped."""
+    home = tmp_path / "home"
+    (home / "logs").mkdir(parents=True)
+    (home / "secrets").mkdir()
+    store_id = str(uuid.uuid4())
+    (home / "state-store.id").write_text(store_id + "\n")
+    (home / "config.json").write_text(json.dumps({"state_store": {"port": 18903}}))
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    curl = fake_bin / "curl"
+    curl.write_text(
+        f"#!/usr/bin/env bash\n{_FAKE_LEASE_RESPONSE}"
+        'if [[ "$*" == *"/control/orchestrator-lease"* ]]; then\n'
+        '  pid_file="$AGENTIC_PERF_HOME/orchestrator.pid"\n'
+        '  if [ -f "$pid_file" ]; then\n'
+        '    pid="$(tr -d \'[:space:]\' < "$pid_file")"\n'
+        '    lease_response "$pid"\n'
+        "  else\n"
+        "    printf '{\"lease\":null}\\n'\n"
+        "  fi\n"
+        "  exit 0\n"
+        "fi\n"
+        'exec 9>>"$AGENTIC_PERF_HOME/state-store.lock"\n'
+        "if flock -n 9; then flock -u 9; exit 7; fi\n"
+        f"printf '%s\\n' '{{\"store_id\":\"{store_id}\"}}'\n"
+    )
+    curl.chmod(curl.stat().st_mode | stat.S_IXUSR)
+
+    store_holder = tmp_path / "store-holder"
+    orch_holder = tmp_path / "orch-holder"
+    _holder(
+        store_holder,
+        role="store",
+        lock_path=home / "state-store.lock",
+        store_id=store_id,
+    )
+    _holder(
+        orch_holder,
+        role="orchestrator",
+        lock_path=home / "orchestrator.pid",
+        store_id=store_id,
+    )
+    # A supervisor that exists immediately but acquires its lock 2s later —
+    # the exact race window from #1399.
+    slow_supervisor = tmp_path / "slow-supervisor"
+    slow_child = tmp_path / "slow-supervisor-child.py"
+    slow_child.write_text(
+        textwrap.dedent(
+            """
+            import fcntl, os, time
+
+            lock = os.environ["AGENTIC_PERF_HOME"] + "/orchestrator-supervisor.lock"
+            # The supervisor process is already visible (and matches the
+            # orchestrator-supervisor cmdline) for two seconds before it owns
+            # its lock: the #1399 race window.
+            time.sleep(2)
+            fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(0)
+            with open(lock, "w") as stream:
+                stream.write(str(os.getpid()))
+            time.sleep(600)
+            """
+        )
+    )
+    slow_supervisor.write_text(
+        "#!/usr/bin/env bash\n"
+        'exec -a "bash start-bg.sh __supervise-orchestrator" '
+        f"{shlex.quote(sys.executable)} {shlex.quote(str(slow_child))}\n"
+    )
+    slow_supervisor.chmod(slow_supervisor.stat().st_mode | stat.S_IXUSR)
+    nohup = fake_bin / "nohup"
+    nohup.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = bash ] && [ "$3" = __supervise-orchestrator ]; then\n'
+        f"    exec {slow_supervisor}\n"
+        'elif [ "$1" = python3 ] && [ "$2" = -m ] && [ "$3" = uvicorn ]; then\n'
+        f'    exec {store_holder} "$AGENTIC_PERF_HOME/state-store.lock" "{store_id}"\n'
+        'elif [ "$1" = python3 ] && [ "$2" = -m ] && [ "$3" = orchestrator.main ]; then\n'
+        f'    exec {orch_holder} "$AGENTIC_PERF_HOME/orchestrator.pid"\n'
+        "fi\n"
+        'exec "$@"\n'
+    )
+    nohup.chmod(nohup.stat().st_mode | stat.S_IXUSR)
+    env = os.environ.copy()
+    env.update(
+        {
+            "AGENTIC_PERF_HOME": str(home),
+            "PATH": f"{fake_bin}:{env['PATH']}",
+            "TEST_STORE_ID": store_id,
+            "START_BG_STORE_TIMEOUT": "2",
+            "START_BG_ORCH_TIMEOUT": "2",
+        }
+    )
+
+    def run_launcher(command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(SCRIPT), command],
+            cwd=REPO,
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=30,
+        )
+
+    first_start = run_launcher("start")
+    assert first_start.returncode == 0, first_start.stdout + first_start.stderr
+    assert "Orchestrator started" in first_start.stdout
+
+    def supervisor_lock_owner() -> int | None:
+        """PID named by the supervisor lock, only when that PID is alive."""
+        try:
+            text = (home / "orchestrator-supervisor.lock").read_text().strip()
+        except OSError:
+            return None
+        if not text.isdigit():
+            return None
+        pid = int(text)
+        return pid if Path(f"/proc/{pid}").exists() else None
+
+    # The supervisor exists (process matches) but has NOT acquired its lock
+    # yet; restart must block until it does.
+    restarted = run_launcher("restart")
+    assert restarted.returncode == 0, restarted.stdout + restarted.stderr
+    assert "Services stopped" in restarted.stdout
+    assert "Orchestrator started" in restarted.stdout
+    # Restart may report success only once the replacement supervisor owns
+    # its lock; otherwise a subsequent stop can miss it (#1399).
+    assert supervisor_lock_owner() is not None
+    # By the time restart reports success, the new supervisor must own its
+    # lock, so an immediate stop reaches it.
+    stopped = run_launcher("stop")
+    assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+    assert "Services stopped" in stopped.stdout
+
+    # Wait past the delayed-lock window: no supervisor may come back and
+    # relaunch an orchestrator the user believes was stopped.
+    time.sleep(3)
+    status = run_launcher("status")
+    assert status.returncode == 0, status.stdout + status.stderr
+    assert "Orchestrator: STOPPED" in status.stdout, status.stdout + status.stderr

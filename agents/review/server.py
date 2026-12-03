@@ -12,7 +12,9 @@ Connected via: AgentMCPClient (agents/mcp_client.py)
 import asyncio
 import json
 import logging
+import math
 import os
+import statistics
 import sys
 from pathlib import Path
 from typing import Any
@@ -21,8 +23,9 @@ _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
     sys.path.insert(0, _project_root)
 
-from agents.crucible_mcp import CrucibleMCPAdapter
+from agents.crucible_mcp import CrucibleMCPAdapter, CrucibleMCPError
 from agents.mcp_audit import create_ticket_mcp
+from agents.mcp_client import MCPToolCallError
 from agents.server_utils import (
     build_crucible_context_gateway,
     build_repo_cache,
@@ -30,6 +33,7 @@ from agents.server_utils import (
     build_ssh_from_ticket,
     controller_context_gateway,
     crucible_context_gateway,
+    crucible_controller_root,
     read_skill_documents,
     ticket_controller_host,
     ticket_state_headers,
@@ -234,6 +238,7 @@ async def _get_crucible_benchmark_context_tool(
         ssh=_ssh,
         controller_host=ticket_controller_host(_ticket),
         mcp_adapter=_crucible_mcp,
+        install_root=crucible_controller_root(),
         ticket_id=os.environ.get("TICKET_ID", ""),
         agent_name="review-agent",
         phase="review",
@@ -266,6 +271,7 @@ async def _legacy_get_crucible_benchmark_context(
             ssh=_ssh,
             controller_host=ticket_controller_host(_ticket),
             mcp_adapter=_crucible_mcp,
+            install_root=crucible_controller_root(),
             ticket_id=os.environ.get("TICKET_ID", ""),
             agent_name="review-agent",
             phase="review",
@@ -371,6 +377,107 @@ def _controller_error(reason: str, message: str) -> str:
     return json.dumps({"status": "error", "reason": reason, "message": message})
 
 
+def _structured_mcp_error(exc: Exception) -> dict[str, Any] | None:
+    """Return a structured body from a redacted MCP tool-call error."""
+
+    if not isinstance(exc, MCPToolCallError):
+        return None
+    try:
+        decoded = json.loads(str(exc))
+    except (TypeError, json.JSONDecodeError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _mcp_controller_error(
+    exc: Exception,
+    fallback_message: str,
+    fallback_reason: str = "mcp_tool_error",
+) -> str:
+    """Preserve controller tool errors without exposing raw transport details.
+
+    Crucible MCP tool failures can carry a JSON body with ``category``,
+    ``code``, and ``message``. That body is the actionable contract for review
+    agents: for example, CDM reports the available metric types and breakouts
+    when a query uses an unsupported name. Raw adapter and connection
+    exceptions do not carry that contract and are reported with a safe generic
+    transport message instead of their unredacted string representation.
+    """
+    retry_classification = getattr(exc, "retry_classification", None)
+    upstream_error = _structured_mcp_error(exc)
+    if (
+        upstream_error is None
+        and isinstance(exc, MCPToolCallError)
+        and retry_classification
+        in {
+            "transport_before_send",
+            "ambiguous_after_send",
+            "service_unavailable",
+        }
+    ):
+        fallback_reason = "mcp_transport_error"
+    if upstream_error is not None:
+        code = upstream_error.get("code")
+        reason = code if isinstance(code, str) and code else fallback_reason
+        message = upstream_error.get("message")
+        if not isinstance(message, str) or not message:
+            message = fallback_message
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": reason,
+                "message": message,
+                "mcp_error": upstream_error,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, MCPToolCallError):
+        raw_message = str(exc).strip()
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": fallback_reason,
+                "message": raw_message or fallback_message,
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, CrucibleMCPError):
+        code = exc.code if isinstance(exc.code, str) and exc.code else "mcp_setup_error"
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": code,
+                "message": str(exc).strip() or fallback_message,
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    if isinstance(exc, ValueError):
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_mcp_response",
+                "message": "Crucible MCP returned an invalid response.",
+                "exception_type": type(exc).__name__,
+                "retry_classification": retry_classification,
+            }
+        )
+
+    return json.dumps(
+        {
+            "status": "error",
+            "reason": "mcp_transport_error",
+            "message": fallback_message,
+            "exception_type": type(exc).__name__,
+            "retry_classification": retry_classification,
+        }
+    )
+
+
 def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
     assigned_controller = ticket_controller_host(_ticket)
     if not assigned_controller or controller != assigned_controller:
@@ -387,10 +494,17 @@ def _review_adapter(controller: str) -> tuple[Any | None, str | None]:
 
 
 def _unknown_mcp_identifier(exc: Exception) -> bool:
-    message = str(exc).casefold()
+    upstream_error = _structured_mcp_error(exc)
+    if upstream_error is not None:
+        code = str(upstream_error.get("code") or "").casefold()
+        if code in {"jobnotfound", "unknown_mcp_job", "unknown_mcp_job_id"}:
+            return True
+        message = str(upstream_error.get("message") or "").casefold()
+    else:
+        message = str(exc).casefold()
     return any(
         marker in message
-        for marker in ("unknown mcp job", "jobnotfound", "not found", "no such job")
+        for marker in ("unknown mcp job", "jobnotfound", "no such job")
     )
 
 
@@ -445,12 +559,20 @@ async def _run_artifact_context(
             return (
                 None,
                 None,
-                _controller_error(
-                    "mcp_transport_error",
-                    "The Crucible MCP artifact request failed.",
-                ),
+                _mcp_controller_error(exc, "The Crucible MCP artifact request failed."),
             )
-    run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    try:
+        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    except Exception as exc:
+        return (
+            None,
+            None,
+            _mcp_controller_error(
+                exc,
+                "The Crucible local-run lookup failed.",
+                fallback_reason="local_run_lookup_failed",
+            ),
+        )
     if run_path is None:
         return (
             None,
@@ -469,14 +591,11 @@ async def _run_artifact_context(
             },
         )
         return {"run_path": run_path}, _decode_mcp_result(raw), None
-    except Exception:
+    except Exception as exc:
         return (
             None,
             None,
-            _controller_error(
-                "mcp_transport_error",
-                "The Crucible MCP artifact request failed.",
-            ),
+            _mcp_controller_error(exc, "The Crucible MCP artifact request failed."),
         )
 
 
@@ -575,17 +694,28 @@ async def read_run_results(
             },
         )
         artifact = _decode_mcp_result(raw)
-    except Exception:
-        return json.dumps(
-            {
-                "status": "unsupported",
-                "run_id": run_id,
-                "file_path": file_path,
-                "reason": "artifact_not_retrievable",
-                "message": (
+    except Exception as exc:
+        error = json.loads(
+            _mcp_controller_error(
+                exc,
+                (
                     "The artifact is not retrievable through the bounded MCP "
                     "artifact contract."
                 ),
+                fallback_reason="artifact_not_retrievable",
+            )
+        )
+        status = (
+            "unsupported"
+            if error.get("reason") in {"artifact_not_retrievable", "result_too_large"}
+            else "error"
+        )
+        return json.dumps(
+            {
+                **error,
+                "status": status,
+                "run_id": run_id,
+                "file_path": file_path,
             }
         )
     text = artifact.get("text")
@@ -637,12 +767,20 @@ async def get_run_summary(
         return json.dumps({**result, "run_id": run_id, "identifier_type": "mcp_job"})
     except Exception as exc:
         if not _unknown_mcp_identifier(exc):
-            return _controller_error(
-                "mcp_transport_error",
+            return _mcp_controller_error(
+                exc,
                 "The Crucible MCP summary request failed.",
+                fallback_reason="summary_query_failed",
             )
 
-    run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    try:
+        run_path, lookup_error = await _find_local_run_path(adapter, run_id)
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The Crucible local-run lookup failed.",
+            fallback_reason="local_run_lookup_failed",
+        )
     if run_path is None:
         return _controller_error(
             "run_not_found", lookup_error or "The run was not found."
@@ -650,10 +788,9 @@ async def get_run_summary(
     try:
         raw = await adapter.call_tool("get_local_run_summary", {"run_path": run_path})
         result = _decode_mcp_result(raw)
-    except Exception:
-        return _controller_error(
-            "mcp_transport_error",
-            "The Crucible MCP historical summary request failed.",
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc, "The Crucible MCP historical summary request failed."
         )
     return json.dumps({**result, "run_id": run_id, "identifier_type": "historical_run"})
 
@@ -671,9 +808,11 @@ async def list_cdm_periods(
     try:
         raw = await adapter.call_tool("list_indexed_periods", {"run": run_id})
         return json.dumps(_decode_mcp_result(raw))
-    except Exception:
-        return _controller_error(
-            "mcp_transport_error", "The Crucible period discovery request failed."
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The Crucible period discovery request failed.",
+            fallback_reason="period_discovery_failed",
         )
 
 
@@ -727,9 +866,11 @@ async def get_cdm_metric(
     try:
         raw = await adapter.call_tool("get_indexed_metric", arguments)
         return json.dumps(_decode_mcp_result(raw))
-    except Exception:
-        return _controller_error(
-            "mcp_transport_error", "The structured CDM metric query failed."
+    except Exception as exc:
+        return _mcp_controller_error(
+            exc,
+            "The structured CDM metric query failed.",
+            fallback_reason="metric_query_failed",
         )
 
 
@@ -848,10 +989,11 @@ async def compare_results(
         try:
             raw = await adapter.call_tool("list_indexed_periods", {"run": run_id})
             period_result = _decode_mcp_result(raw)
-        except Exception:
-            return _controller_error(
-                "period_discovery_failed",
+        except Exception as exc:
+            return _mcp_controller_error(
+                exc,
                 f"Period discovery failed for run {run_id}.",
+                fallback_reason="period_discovery_failed",
             )
         periods = []
         for item in period_result.get("periods", []):
@@ -918,10 +1060,11 @@ async def compare_results(
         try:
             raw = await adapter.call_tool("get_indexed_metric", arguments)
             metric_result = _decode_mcp_result(raw)
-        except Exception:
-            return _controller_error(
-                "mcp_transport_error",
+        except Exception as exc:
+            return _mcp_controller_error(
+                exc,
                 f"The structured CDM metric query failed for run {run_id}.",
+                fallback_reason="metric_query_failed",
             )
         aggregates, non_numeric = _metric_aggregates(metric_result, aggregation)
         results[run_id] = {
@@ -941,6 +1084,310 @@ async def compare_results(
             "results": results,
         }
     )
+
+
+# ---------------------------------------------------------------------------
+# Deterministic per-period metric querying
+#
+# Crucible records tool metrics (mpstat CPU, sar-net, procstat, ...)
+# continuously, but a benchmark is only active inside its periods. The idle
+# gaps between periods carry no load, so a whole-run average dilutes real
+# busy-time utilization with idle time. These helpers discover the run's
+# indexed primary periods in code and query the metric once per period,
+# returning a duration-weighted mean for each period plus an aggregate across
+# periods. The LLM chooses only the metric (source/type/breakout), never the
+# time math. No caller-supplied time window is involved, so the "per period"
+# scoping cannot be bypassed by a model that miscomputes timestamps.
+# ---------------------------------------------------------------------------
+
+_MAX_CONCURRENT_PERIOD_QUERIES = 8
+
+
+def _weighted_point_mean(points: Any) -> tuple[float | None, int, float]:
+    """Duration-weighted mean of metric-data points within one period.
+
+    Returns ``(mean, point_count, total_duration_ms)``. ``mean`` is ``None``
+    when there are no usable numeric points. Point durations weight each
+    sample of the period; points without a duration (or with a non-finite one)
+    still count toward ``point_count`` but contribute no weight. Falls back to
+    an unweighted mean when no usable durations remain. Non-finite values and
+    durations are dropped so the result is always JSON-safe. Booleans are
+    rejected because ``bool`` is a subclass of ``int``.
+    """
+    vals: list[tuple[float, float | None]] = []
+    if isinstance(points, list):
+        for p in points:
+            if not isinstance(p, dict):
+                continue
+            v = p.get("value")
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                continue
+            v_float = float(v)
+            if not math.isfinite(v_float):
+                continue
+            d = p.get("duration")
+            d_val: float | None = None
+            if isinstance(d, (int, float)) and not isinstance(d, bool):
+                d_float = float(d)
+                if math.isfinite(d_float) and d_float > 0:
+                    d_val = d_float
+            vals.append((v_float, d_val))
+    if not vals:
+        return None, 0, 0.0
+    total_dur = sum(d for _, d in vals if d is not None)
+    if total_dur > 0:
+        weighted = sum(v * d for v, d in vals if d is not None) / total_dur
+        return weighted, len(vals), total_dur
+    return sum(v for v, _ in vals) / len(vals), len(vals), 0.0
+
+
+def _aggregate_across_samples(samples: list[Any]) -> dict:
+    """Summarize per-period means across periods.
+
+    Each item is either a bare mean or a ``(mean, duration_ms)`` pair (as
+    produced by ``_weighted_point_mean``). ``n_samples`` is the number of
+    periods that produced a usable mean, not the number of raw metric points.
+    The cross-period ``mean`` is duration-weighted whenever every contributing
+    period reports a positive duration, so a long period is not outvoted by a
+    short one; otherwise it falls back to the unweighted mean. The
+    ``weighting`` field reports which mode produced ``mean`` (``"duration"`` or
+    ``"unweighted"``). ``min``/``max``/``stddev`` are unweighted statistics over
+    the per-period means, and
+    ``stddev`` is the sample standard deviation (``n - 1`` denominator, ``0.0``
+    for a single period). Returns ``{"n_samples": 0}`` when no period produced
+    a usable mean.
+    """
+    means: list[float] = []
+    durations: list[float | None] = []
+    for item in samples:
+        mean: Any = item
+        duration: Any = None
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            mean, duration = item
+        if isinstance(mean, bool) or not isinstance(mean, (int, float)):
+            continue
+        mean_float = float(mean)
+        if not math.isfinite(mean_float):
+            continue
+        duration_float: float | None = None
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            candidate = float(duration)
+            if math.isfinite(candidate) and candidate > 0:
+                duration_float = candidate
+        means.append(mean_float)
+        durations.append(duration_float)
+    if not means:
+        return {"n_samples": 0}
+    if all(d is not None for d in durations):
+        total_dur = sum(d for d in durations if d is not None)
+        aggregate_mean = (
+            sum(m * d for m, d in zip(means, durations) if d is not None) / total_dur
+        )
+        weighting = "duration"
+    else:
+        aggregate_mean = statistics.fmean(means)
+        weighting = "unweighted"
+    return {
+        "n_samples": len(means),
+        "mean": aggregate_mean,
+        "weighting": weighting,
+        "min": min(means),
+        "max": max(means),
+        "stddev": statistics.stdev(means) if len(means) > 1 else 0.0,
+    }
+
+
+def _discovered_period_ids(period_result: Any) -> list[str]:
+    """Return unique, nonempty primary period IDs in discovery order."""
+    periods: list[str] = []
+    if not isinstance(period_result, dict):
+        return periods
+    raw_periods = period_result.get("periods")
+    if not isinstance(raw_periods, list):
+        return periods
+    for item in raw_periods:
+        if isinstance(item, dict):
+            period_id = item.get("primary_period_id")
+            if isinstance(period_id, str) and period_id:
+                periods.append(period_id)
+    return list(dict.fromkeys(periods))
+
+
+@mcp.tool()
+async def get_run_metric_by_period(
+    controller: str,
+    run_id: str,
+    source: str,
+    type: str,
+    breakout: list[str] | None = None,
+    filter: str = "",
+    resolution: int = 1,
+) -> str:
+    """Fetch one Crucible tool/benchmark metric bounded to each discovered primary period.
+
+    Continuously sampled tool metrics (mpstat CPU, sar-net, procstat, ...) are
+    averaged over the whole run by default, which dilutes active-time values
+    with the idle time between periods. This tool discovers the run's indexed
+    primary periods and queries the metric once per period, returning a
+    duration-weighted mean for each period plus an aggregate across periods.
+    The caller supplies only source/type (e.g. source='mpstat',
+    type='Busy-CPU') and an optional breakout (e.g. ['cpu']); the tool does all
+    period time math. Crucible only.
+    """
+    if not run_id or not source or not type:
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_arguments",
+                "message": "run_id, source, and type must be non-empty.",
+            }
+        )
+    if (
+        not isinstance(resolution, int)
+        or isinstance(resolution, bool)
+        or resolution < 1
+    ):
+        return json.dumps(
+            {
+                "status": "error",
+                "reason": "invalid_arguments",
+                "message": "resolution must be an integer >= 1.",
+            }
+        )
+
+    await _ensure_cdm_init()
+    adapter, error = _review_adapter(controller)
+    if adapter is None or error is not None:
+        return error
+
+    breakout = breakout or []
+    try:
+        raw = await adapter.call_tool("list_indexed_periods", {"run": run_id})
+        period_result = _decode_mcp_result(raw)
+    except Exception as exc:
+        logger.warning(
+            "Period discovery failed for run %s: %s",
+            run_id,
+            exc.__class__.__name__,
+        )
+        return _mcp_controller_error(
+            exc,
+            f"Period discovery failed for run {run_id}.",
+            fallback_reason="period_discovery_failed",
+        )
+
+    periods = _discovered_period_ids(period_result)
+    if not periods:
+        return json.dumps(
+            {
+                "status": "no_data",
+                "run_id": run_id,
+                "source": source,
+                "type": type,
+                "message": "Run has no indexed primary periods (not indexed yet?).",
+            }
+        )
+
+    async def _metric(period_id: str) -> dict[str, Any]:
+        arguments: dict[str, Any] = {
+            "run": run_id,
+            "source": source,
+            "type": type,
+            "resolution": resolution,
+            "period": period_id,
+        }
+        if breakout:
+            arguments["breakout"] = breakout
+        if filter:
+            arguments["filter"] = filter
+        try:
+            raw = await adapter.call_tool("get_indexed_metric", arguments)
+            metric_result = _decode_mcp_result(raw)
+        except Exception as exc:
+            logger.warning(
+                "Period-scoped metric query failed for run %s period %s: %s",
+                run_id,
+                period_id,
+                exc.__class__.__name__,
+            )
+            error = json.loads(
+                _mcp_controller_error(
+                    exc,
+                    "The structured CDM metric query failed for this period.",
+                    fallback_reason="metric_query_failed",
+                )
+            )
+            return {
+                "period": period_id,
+                "error": error["message"],
+                **error,
+            }
+        values = metric_result.get("values")
+        per_breakout: dict[str, dict[str, Any]] = {}
+        if isinstance(values, dict):
+            for key, points in values.items():
+                mean, count, duration = _weighted_point_mean(points)
+                per_breakout[str(key)] = {
+                    "mean": mean,
+                    "points": count,
+                    "duration_ms": duration,
+                }
+        return {"period": period_id, "values": per_breakout}
+
+    semaphore = asyncio.Semaphore(_MAX_CONCURRENT_PERIOD_QUERIES)
+
+    async def _metric_limited(period_id: str) -> dict[str, Any]:
+        async with semaphore:
+            return await _metric(period_id)
+
+    period_results = await asyncio.gather(*[_metric_limited(p) for p in periods])
+
+    by_breakout: dict[str, list[Any]] = {}
+    for result in period_results:
+        values = result.get("values")
+        if not isinstance(values, dict):
+            continue
+        for key, info in values.items():
+            if not isinstance(info, dict):
+                continue
+            by_breakout.setdefault(key, []).append(
+                (info.get("mean"), info.get("duration_ms"))
+            )
+    aggregate = {
+        key: _aggregate_across_samples(means) for key, means in by_breakout.items()
+    }
+
+    failed = [r["period"] for r in period_results if "error" in r]
+    if len(failed) == len(period_results):
+        return json.dumps(
+            {
+                "status": "error",
+                "run_id": run_id,
+                "source": source,
+                "type": type,
+                "reason": "metric_query_failed",
+                "message": "Every period-scoped metric query failed.",
+                "period_results": period_results,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "status": "ok",
+        "run_id": run_id,
+        "source": source,
+        "type": type,
+        "breakout": breakout,
+        "period_bounded": True,
+        "note": (
+            "Values are bounded to each discovered primary period; "
+            "inter-period idle time is excluded."
+        ),
+        "period_results": period_results,
+        "aggregate": aggregate,
+    }
+    if failed:
+        payload["failed_periods"] = failed
+    return json.dumps(payload)
 
 
 # ---------------------------------------------------------------------------

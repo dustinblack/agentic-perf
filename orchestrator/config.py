@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from paths import CONFIG_PATH, get_instance_name, resolve_state_store
+from providers.llm.factory import provider_safety_profile
+from providers.moderation import MODERATION_CATEGORIES
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +102,13 @@ class OrchestratorConfig:
         cfg = raw_config if raw_config is not None else _load_config_file()
         self.raw = cfg  # Full config for subsystem access
         llm_cfg = cfg.get("llm", {})
+        moderation_cfg = cfg.get("moderation", {})
+        if not isinstance(moderation_cfg, dict):
+            raise ValueError("moderation must be an object")
+        moderation_enabled = moderation_cfg.get("enabled", True)
+        if not isinstance(moderation_enabled, bool):
+            raise ValueError("moderation.enabled must be a boolean")
+        self.moderation_enabled = moderation_enabled
 
         resolved_store_url, resolved_store_port = resolve_state_store(cfg)
         self.state_store_url = state_store_url or resolved_store_url
@@ -346,6 +355,26 @@ class OrchestratorConfig:
             "stale_task_timeout",
             3600.0,
         )
+        # The watchdog excludes llm_request events from the staleness clock
+        # (#1341), so a healthy in-flight LLM call — which can legitimately
+        # run as long as llm_timeout — must not be falsely expired: the
+        # stale threshold must exceed the LLM timeout with grace for the
+        # response event to land.
+        if (
+            self.stale_task_timeout > 0
+            and self.llm_timeout > 0
+            and self.stale_task_timeout <= self.llm_timeout
+        ):
+            clamped = self.llm_timeout + 300.0
+            logger.warning(
+                "STALE_TASK_TIMEOUT (%ss) must exceed LLM_TIMEOUT (%ss); "
+                "raising it to %ss so healthy in-flight LLM calls are not "
+                "falsely expired",
+                self.stale_task_timeout,
+                self.llm_timeout,
+                clamped,
+            )
+            self.stale_task_timeout = clamped
 
         # Per-user teardown default. When a ticket does not
         # explicitly set directives.skip_teardown, this value
@@ -822,6 +851,27 @@ def build_redacted_config(
         if timeout is not None:
             safe_model_timeouts[model] = timeout
 
+    effective_providers = {config.llm_provider}
+    for agent_config in config._agent_models.values():
+        if isinstance(agent_config, dict):
+            provider = agent_config.get("provider", config.llm_provider)
+            if isinstance(provider, str):
+                effective_providers.add(provider)
+    provider_safety_profiles: dict[str, dict[str, Any]] = {}
+    for provider in sorted(
+        provider_name
+        for provider_name in effective_providers
+        if isinstance(provider_name, str)
+    ):
+        profile = provider_safety_profile(provider)
+        if config.moderation_enabled:
+            profile["application_layer"] = {
+                "control": "deterministic-hap-moderation",
+                "fail_closed": True,
+                "categories": list(MODERATION_CATEGORIES),
+            }
+        provider_safety_profiles[provider] = profile
+
     snapshot: dict = {
         "instance_name": config.instance_name,
         "agentic_perf_home": str(agentic_perf_home),
@@ -858,6 +908,12 @@ def build_redacted_config(
             "model_timeouts": safe_model_timeouts,
             "max_tokens": config.llm_max_tokens,
             "reasoning_effort": config.llm_reasoning_effort,
+            "provider_safety_profiles": provider_safety_profiles,
+        },
+        "moderation": {
+            "enabled": config.moderation_enabled,
+            "fail_closed": True,
+            "categories": list(MODERATION_CATEGORIES),
         },
         "orchestrator": {
             "poll_interval": config.poll_interval,

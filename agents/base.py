@@ -13,6 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Literal
 
+from providers.comment_authors import is_machine_comment_author
 from providers.events import EventBus
 from providers.execution import AuditedAsyncHTTPClient
 from providers.iteration_budget import (
@@ -30,6 +31,8 @@ from providers.llm.base import (
     ToolDefinition,
     ToolResult,
 )
+from providers.llm.moderated import ModeratedLLMProvider
+from providers.moderation import ModerationBlockedError, ModerationDecision
 from providers.tracing import (
     ActionType,
     LifecycleState,
@@ -248,6 +251,15 @@ class AgentBase(ABC):
     # to the ticket scratchpad workspace to optimize LLM tokens.
     DEFAULT_TOOL_SPILL_THRESHOLD = 4096
 
+    @property
+    def llm(self) -> LLMProvider:
+        return self._llm
+
+    @llm.setter
+    def llm(self, llm_provider: LLMProvider) -> None:
+        self._llm = llm_provider
+        self._attach_moderation_audit()
+
     def __init__(
         self,
         agent_name: str,
@@ -291,6 +303,34 @@ class AgentBase(ABC):
         self.trace_context = None
         self._trace = TraceRecorder()
         self._trace_terminal_state = LifecycleState.COMPLETED
+        self._attach_moderation_audit()
+
+    def set_llm_provider(self, llm_provider: LLMProvider) -> None:
+        self.llm = llm_provider
+
+    def _attach_moderation_audit(self) -> None:
+        if not isinstance(self.llm, ModeratedLLMProvider):
+            return
+        self.llm.set_audit_callback(self._record_moderation_audit)
+
+    def _record_moderation_audit(self, decision: ModerationDecision) -> None:
+        ticket_id = self._current_ticket_id or "unknown"
+        if self._events is None:
+            logger.warning(
+                "content_filtered",
+                extra={
+                    "event_type": "content_filtered",
+                    "ticket_id": ticket_id,
+                    **decision.audit_data(),
+                },
+            )
+            return
+        self._events.emit(
+            ticket_id,
+            self.agent_name,
+            "content_filtered",
+            decision.audit_data(),
+        )
 
     def _install_mcp_tools(self, mcp_tools: list[ToolDefinition]) -> None:
         """Merge fresh MCP tools while preserving immutable local tool definitions."""
@@ -467,6 +507,8 @@ class AgentBase(ABC):
                 outcome=(
                     OperationOutcome.CANCELLED
                     if self._trace_terminal_state == LifecycleState.CANCELLED
+                    else OperationOutcome.INDETERMINATE
+                    if self._trace_terminal_state == LifecycleState.PAUSED
                     else OperationOutcome.FAILURE
                     if self._trace_terminal_state
                     in {LifecycleState.ABORTED, LifecycleState.FAILED}
@@ -555,6 +597,21 @@ class AgentBase(ABC):
     ) -> None:
         if self._events:
             self._events.emit(ticket_id, self.agent_name, event_type, data)
+
+    def _record_llm_usage(self, ticket_id: str, usage: dict[str, Any] | None) -> None:
+        if not usage or not self._events:
+            return
+        self._events.record_llm_usage(
+            ticket_id=ticket_id,
+            input_tokens=usage.get("input_tokens", 0),
+            output_tokens=usage.get("output_tokens", 0),
+            duration_ms=0,
+            model=usage.get("model", ""),
+            agent_name=self.agent_name,
+            cache_read_input_tokens=usage.get("cache_read_input_tokens", 0),
+            cache_creation_input_tokens=usage.get("cache_creation_input_tokens", 0),
+        )
+        self._emit(ticket_id, "llm_usage", usage)
 
     # Agent roles where investigation context is relevant.
     # Introspection and retrospective agents serve different
@@ -688,6 +745,13 @@ class AgentBase(ABC):
         ticket = await self._get_ticket(ticket_id)
         if not isinstance(ticket.get("custom_fields"), dict):
             ticket = {**ticket, "custom_fields": {}}
+        # Watermark for #1377: when this run's conversation is snapshotted,
+        # record which comments already existed so a remembered resume can
+        # append only the comments that arrived after the snapshot instead
+        # of re-appending the whole history every resume.
+        self._snapshot_comment_ids = [
+            c.get("id") for c in (ticket.get("comments") or []) if c.get("id")
+        ]
         self._dispatched_status = ticket.get("status", "")
         if not getattr(self, "_iteration_agent_type", None):
             self._iteration_agent_type = STATUS_AGENT_MAP.get(
@@ -777,11 +841,35 @@ class AgentBase(ABC):
             logger.info(
                 f"[{self.agent_name}] Resuming with {len(messages)} previous messages"
             )
+            # The snapshot predates whatever comment resumed this agent;
+            # without this the reply that resumed the ticket is invisible
+            # and the agent replays its stale prior outcome (#1377). Append
+            # the comments that arrived after the snapshot's watermark so
+            # the resuming instruction is always delivered, without
+            # re-appending the history the snapshot already contains.
+            watermark = cf.get("previous_messages_comment_ids") or []
+            seen = set(watermark) if isinstance(watermark, list) else set()
+            new_comments = [
+                c for c in self._user_comments(ticket) if c.get("id") not in seen
+            ]
+            if new_comments:
+                content = (
+                    "\n## Comments Since the Saved Conversation\n"
+                    "These arrived after the conversation snapshot above; "
+                    "the newest one is the instruction that resumed you.\n"
+                )
+                for comment in new_comments:
+                    content += (
+                        f"\n**{comment.get('author', 'user')}:** "
+                        f"{comment.get('body', '')}\n"
+                    )
+                messages.append({"role": "user", "content": content})
             await self._update_fields(
                 ticket_id,
                 {
                     "remember_previous": None,
                     "previous_messages": None,
+                    "previous_messages_comment_ids": None,
                 },
             )
         else:
@@ -1155,26 +1243,7 @@ class AgentBase(ABC):
                     },
                 )
 
-                if response.usage and self._events:
-                    self._events.record_llm_usage(
-                        ticket_id=ticket_id,
-                        input_tokens=response.usage.get("input_tokens", 0),
-                        output_tokens=response.usage.get("output_tokens", 0),
-                        duration_ms=0,
-                        model=response.usage.get("model", ""),
-                        agent_name=self.agent_name,
-                        cache_read_input_tokens=response.usage.get(
-                            "cache_read_input_tokens", 0
-                        ),
-                        cache_creation_input_tokens=response.usage.get(
-                            "cache_creation_input_tokens", 0
-                        ),
-                    )
-                    self._emit(
-                        ticket_id,
-                        "llm_usage",
-                        response.usage,
-                    )
+                self._record_llm_usage(ticket_id, response.usage)
 
                 # --- Context guard (checked first) ---
                 if (
@@ -1387,6 +1456,25 @@ class AgentBase(ABC):
                         t.name.startswith("submit_") for t in (self.tools or [])
                     )
                     if has_submit_tool:
+                        text_fallback = await self._handle_text_completion_before_hitl(
+                            ticket_id, response
+                        )
+                        if text_fallback is not None:
+                            if text_fallback:
+                                messages.append(
+                                    {
+                                        "role": "assistant",
+                                        "content": response.raw_content,
+                                    }
+                                )
+                                messages.append(
+                                    {"role": "user", "content": text_fallback}
+                                )
+                                await self._save_messages(
+                                    ticket_id, messages, required=True
+                                )
+                                continue
+                            break
                         if self._hitl_just_resumed and not self._post_hitl_nudge_used:
                             self._post_hitl_nudge_used = True
                             self._hitl_just_resumed = False
@@ -1446,7 +1534,14 @@ class AgentBase(ABC):
                         self._hitl_just_resumed = True
                         self._post_hitl_nudge_used = False
                         continue
-                    await self._handle_completion(ticket_id, response)
+                    retry_message = await self._handle_completion(ticket_id, response)
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 # LLM responded with tool calls — HITL nudge
@@ -1606,7 +1701,9 @@ class AgentBase(ABC):
                         raw_content=response.raw_content,
                     )
                     try:
-                        await self._handle_completion(ticket_id, submit_response)
+                        retry_message = await self._handle_completion(
+                            ticket_id, submit_response
+                        )
                     except asyncio.CancelledError:
                         self._trace_terminal_state = LifecycleState.CANCELLED
                         self._trace.record(
@@ -1637,6 +1734,13 @@ class AgentBase(ABC):
                         duration_ms=submit_timer.elapsed_ms(),
                         outcome=OperationOutcome.SUCCESS,
                     )
+                    if isinstance(retry_message, str) and retry_message:
+                        messages.append(
+                            {"role": "assistant", "content": response.raw_content}
+                        )
+                        messages.append({"role": "user", "content": retry_message})
+                        await self._save_messages(ticket_id, messages, required=True)
+                        continue
                     break
 
                 messages.append({"role": "assistant", "content": response.raw_content})
@@ -1901,6 +2005,12 @@ class AgentBase(ABC):
             # emitting an error event, since this is expected/intentional.
             logger.info(f"[{self.agent_name}] Stopped cleanly after HITL timeout: {e}")
             return
+        except ModerationBlockedError as exc:
+            self._record_llm_usage(ticket_id, exc.usage)
+            await self._handle_moderation_block(
+                ticket_id, ticket.get("status", ""), exc
+            )
+            return
         except Exception as e:
             self._emit(ticket_id, "agent_error", {"reason": str(e)})
             raise
@@ -1911,6 +2021,97 @@ class AgentBase(ABC):
         self._emit(ticket_id, "agent_finished")
         logger.info(f"[{self.agent_name}] Finished on ticket {ticket_id}")
 
+    async def _handle_moderation_block(
+        self,
+        ticket_id: str,
+        current_status: str,
+        error: ModerationBlockedError,
+    ) -> None:
+        decision = error.decision
+        if not decision.audit_recorded:
+            self._emit_moderation_audit_failure(ticket_id, decision)
+        terminal_event: str | None = None
+        comment = (
+            f"**Agent {self.agent_name} stopped safely.** The request or response "
+            "failed content moderation and was not displayed or executed."
+        )
+        terminal_data = {"mode": "content_moderation", **decision.audit_data()}
+        try:
+            await self._add_comment(ticket_id, comment)
+            if self._can_pause_for_guidance(current_status):
+                await self._transition_ticket(
+                    ticket_id,
+                    "awaiting_customer_guidance",
+                    comment=(
+                        f"{self.agent_name} stopped because content failed moderation"
+                    ),
+                )
+                terminal_event = "agent_stopped"
+                self._trace_terminal_state = LifecycleState.PAUSED
+            else:
+                terminal_event = "agent_aborted"
+                self._trace_terminal_state = LifecycleState.ABORTED
+                await self._abort_unpausable(
+                    ticket_id,
+                    current_status,
+                    "content_moderation",
+                )
+        except AgentAbortedError:
+            if terminal_event is None:
+                terminal_event = "agent_aborted"
+                self._trace_terminal_state = LifecycleState.ABORTED
+            raise
+        except Exception:
+            if terminal_event is None:
+                terminal_event = "agent_error"
+                self._trace_terminal_state = LifecycleState.FAILED
+            logger.exception(
+                "[%s] Could not complete moderation pause for %s",
+                self.agent_name,
+                ticket_id,
+            )
+        finally:
+            if terminal_event is not None:
+                self._emit(ticket_id, terminal_event, terminal_data)
+
+    def _emit_moderation_audit_failure(
+        self,
+        ticket_id: str,
+        decision: ModerationDecision,
+    ) -> None:
+        data = decision.audit_data()
+        if self._events is None:
+            logger.error(
+                "moderation_audit_failed",
+                extra={
+                    "event_type": "moderation_audit_failed",
+                    "ticket_id": ticket_id,
+                    "direction": data["direction"],
+                    "scope": data["scope"],
+                },
+            )
+            return
+        try:
+            self._emit(
+                ticket_id,
+                "moderation_audit_failed",
+                {
+                    "direction": data["direction"],
+                    "scope": data["scope"],
+                    "failure_reason": "audit_failed",
+                },
+            )
+        except Exception:
+            logger.error(
+                "moderation_audit_failed",
+                extra={
+                    "event_type": "moderation_audit_failed",
+                    "ticket_id": ticket_id,
+                    "direction": data["direction"],
+                    "scope": data["scope"],
+                },
+            )
+
     @abstractmethod
     def _system_prompt(self, ticket: dict[str, Any]) -> str: ...
 
@@ -1920,7 +2121,19 @@ class AgentBase(ABC):
     @abstractmethod
     async def _handle_completion(
         self, ticket_id: str, response: LLMResponse
-    ) -> None: ...
+    ) -> str | None: ...
+
+    async def _handle_text_completion_before_hitl(
+        self, ticket_id: str, response: LLMResponse
+    ) -> str | None:
+        """Optionally handle a parseable text completion before generic HITL.
+
+        Return ``None`` when the completion is not handled and the normal
+        no-submit-tool escalation should run. Return a non-empty string as a
+        retry prompt to continue the LLM loop, or an empty string when the
+        handler completed the work (including requesting HITL itself).
+        """
+        return None
 
     @staticmethod
     def _parse_json_response(text: str | None) -> dict[str, Any]:
@@ -2029,13 +2242,29 @@ class AgentBase(ABC):
         return "\n\n".join(parts)
 
     @staticmethod
-    def _user_comments(ticket: dict[str, Any]) -> list[dict[str, Any]]:
-        """Return only user-authored comments from a ticket.
+    def _is_machine_comment_author(author: Any) -> bool:
+        """True for pipeline-generated comments, never for a human's.
+
+        This delegates to the shared low-level classifier so host-candidate
+        extraction and agent context filtering cannot drift in their definition
+        of machine authorship.
+        """
+        return is_machine_comment_author(author)
+
+    @classmethod
+    def _user_comments(cls, ticket: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return only human-authored comments from a ticket.
 
         Agent and system handoff messages are pipeline noise and should
-        not be injected into any agent's initial context.
+        not be injected into any agent's initial context. Human comments
+        carry author "user" (single-user) or the submitting user's name
+        (multi-user).
         """
-        return [c for c in (ticket.get("comments") or []) if c.get("author") == "user"]
+        return [
+            c
+            for c in (ticket.get("comments") or [])
+            if not cls._is_machine_comment_author(c.get("author"))
+        ]
 
     @staticmethod
     def _effective_harness(
@@ -2349,6 +2578,8 @@ class AgentBase(ABC):
             "intentional_agent_retry",
             "transport_before_send",
             "ambiguous_after_send",
+            "service_unavailable",
+            "request_rejected",
         ],
     ) -> str:
         """Return retry context without scheduling an automatic retry."""
@@ -2929,10 +3160,16 @@ class AgentBase(ABC):
         *,
         required: bool = False,
     ) -> None:
+        fields: dict[str, Any] = {"previous_messages": messages}
+        # Snapshot watermark (#1377): lets a remembered resume deliver only
+        # the comments that arrived after this snapshot.
+        watermark = getattr(self, "_snapshot_comment_ids", None)
+        if watermark is not None:
+            fields["previous_messages_comment_ids"] = watermark
         try:
             await self._update_fields(
                 ticket_id,
-                {"previous_messages": messages},
+                fields,
             )
         except Exception:
             logger.debug(f"Failed to save messages for {ticket_id}")

@@ -24,6 +24,7 @@ from contextlib import AsyncExitStack
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import urlparse
 
 _project_root = str(Path(__file__).resolve().parents[2])
 if _project_root not in sys.path:
@@ -32,7 +33,12 @@ if _project_root not in sys.path:
 from fastmcp.tools.base import ToolResult
 
 from agents.crucible_mcp import CrucibleMCPAdapter
-from agents.ethtool import flow_rule_is_verifiable, parse_ethtool_flow_rules
+from agents.ethtool import (
+    flow_rule_is_verifiable,
+    parse_ethtool_channels,
+    parse_ethtool_coalesce,
+    parse_ethtool_flow_rules,
+)
 from agents.infra.topology import discover_cache_topology
 from agents.mcp_audit import create_ticket_mcp
 from agents.server_utils import (
@@ -47,11 +53,13 @@ from agents.server_utils import (
 from agents.server_utils import (
     ticket_controller_host as _ticket_controller_host,
 )
+from providers.crucible_service import CrucibleServiceProbe
 from providers.execution import (
     AuditedFilesystem,
     RootedPath,
     durable_filesystem_emitter,
 )
+from providers.redaction import get_shared_redactor
 from providers.ssh import _PID_SENTINEL, SSHExecutor, SSHResult, parse_pid_sentinel
 
 logger = logging.getLogger(__name__)
@@ -379,7 +387,50 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         adapter = await _crucible_mcp_adapter(controller)
     except _ControllerContextMismatchError:
         return _controller_mismatch_result()
-    result = await adapter.list_userenvs()
+    try:
+        result = await adapter.list_userenvs()
+    except Exception as exc:
+        probe = None
+        probe_error = None
+        try:
+            await _ensure_ssh_context()
+            (
+                _probe_adapter,
+                probe_client,
+                token,
+                scheme,
+                health_host,
+                port,
+                trust,
+            ) = await _crucible_service_context(controller)
+            probe = await probe_client.probe(
+                controller,
+                health_host=health_host,
+                port=port,
+                token=token,
+                scheme=scheme,
+                trust=trust,
+            )
+        except Exception as probe_exc:
+            probe_error = type(probe_exc).__name__
+        ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+        message = get_shared_redactor().redact_string(ticket_id or "unknown", str(exc))
+        payload = {
+            "status": "failed",
+            "reason_code": "controller_mcp_unavailable",
+            "controller": controller,
+            "message": message,
+            "classification": (
+                probe.get("classification") if probe else "probe_unavailable"
+            ),
+            "service_probe": probe,
+            "probe_error": probe_error,
+        }
+        return ToolResult(
+            content=json.dumps(payload, sort_keys=True),
+            structured_content=payload,
+            is_error=True,
+        )
     return json.dumps(
         {
             "controller": controller,
@@ -388,6 +439,122 @@ async def list_controller_userenvs(controller: str) -> str | ToolResult:
         },
         indent=2,
     )
+
+
+async def _crucible_service_token() -> str | None:
+    try:
+        provider = _secrets_provider or _build_secrets()
+        token = await provider.get_secret("crucible-mcp/token")
+    except Exception:
+        return None
+    return token if isinstance(token, str) and token.strip() else None
+
+
+def _infra_failure_result(reason_code: str, message: str) -> ToolResult:
+    ticket_id = _ticket_id or os.environ.get("TICKET_ID", "")
+    safe = get_shared_redactor().redact_string(ticket_id or "unknown", message)
+    payload = {
+        "status": "failed",
+        "reason_code": reason_code,
+        "message": safe,
+    }
+    return ToolResult(
+        content=json.dumps(payload, sort_keys=True),
+        structured_content=payload,
+        is_error=True,
+    )
+
+
+def _crucible_service_probe_for(controller: str) -> CrucibleServiceProbe:
+    return CrucibleServiceProbe(
+        _get_ssh(),
+        ticket_id=_ticket_id or os.environ.get("TICKET_ID"),
+    )
+
+
+async def _crucible_service_context(controller: str):
+    adapter = await _crucible_mcp_adapter(controller)
+    parsed = urlparse(adapter.endpoint())
+    token = await adapter.bearer_token()
+    probe = _crucible_service_probe_for(controller)
+    scheme = parsed.scheme or "http"
+    default_port = 443 if scheme == "https" else 80
+    return (
+        adapter,
+        probe,
+        token,
+        scheme,
+        parsed.hostname or controller,
+        parsed.port or default_port,
+        adapter.trust(),
+    )
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_probe(controller: str) -> str | ToolResult:
+    """Independently probe a controller's Crucible MCP service."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return _infra_failure_result("controller_resolution_failed", str(exc))
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return _controller_mismatch_result()
+    try:
+        (
+            _adapter,
+            probe,
+            token,
+            scheme,
+            health_host,
+            port,
+            trust,
+        ) = await _crucible_service_context(controller)
+        result = await probe.probe(
+            controller,
+            health_host=health_host,
+            port=port,
+            token=token,
+            scheme=scheme,
+            trust=trust,
+        )
+    except _ControllerContextMismatchError:
+        return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("service_probe_failed", str(exc))
+    return json.dumps(result, sort_keys=True)
+
+
+@mcp.tool()
+@_requires_ssh_context
+async def crucible_service_logs(controller: str, lines: int = 200) -> str | ToolResult:
+    """Retrieve bounded Crucible MCP service logs from a controller."""
+    try:
+        trusted = await _trusted_ticket_controller(
+            _ticket_id or os.environ.get("TICKET_ID", "")
+        )
+    except Exception as exc:
+        return _infra_failure_result("controller_resolution_failed", str(exc))
+    if controller.lower().strip("[]") != trusted.lower().strip("[]"):
+        return _controller_mismatch_result()
+    try:
+        (
+            _adapter,
+            probe,
+            token,
+            _scheme,
+            _health_host,
+            _port,
+            _trust,
+        ) = await _crucible_service_context(controller)
+        result = await probe.logs(controller, lines=lines, token=token)
+    except _ControllerContextMismatchError:
+        return _controller_mismatch_result()
+    except Exception as exc:
+        return _infra_failure_result("service_logs_failed", str(exc))
+    return json.dumps(result, sort_keys=True)
 
 
 @mcp.tool()
@@ -515,11 +682,14 @@ async def get_ethtool_info(
     the original flow-type/action text and each qualifier's label, value, and
     mask alongside the unmodified command output. Partial or unsupported rule
     details remain visible and are marked with ``partial=true``.
+    mode='channels' returns current vs maximum channel counts (ethtool -l) and
+    mode='coalesce' returns interrupt coalescing state (ethtool -c), so tuning
+    can be recorded and verified without shelling out by hand.
 
     Args:
         host: IP to SSH into
         iface: Network interface name (e.g. eth0)
-        mode: 'features', 'stats', or 'flow_rules'
+        mode: 'features', 'stats', 'flow_rules', 'channels', or 'coalesce'
         pattern: Case-insensitive regex to filter feature/stat keys (e.g.
             'rx|tx' returns only keys matching that pattern). Empty = all keys.
         active_only: (features mode only) When True (the default), return
@@ -529,7 +699,7 @@ async def get_ethtool_info(
     """
     compiled = None
     if pattern:
-        if mode == "flow_rules":
+        if mode not in ("features", "stats"):
             return json.dumps(
                 {
                     "success": False,
@@ -554,17 +724,22 @@ async def get_ethtool_info(
         flag = "-S"
     elif mode == "flow_rules":
         flag = "-u"
+    elif mode == "channels":
+        flag = "-l"
+    elif mode == "coalesce":
+        flag = "-c"
     else:
         return json.dumps(
             {
                 "success": False,
                 "error": (
-                    f"Unknown mode {mode!r}. Use 'features', 'stats', or 'flow_rules'."
+                    f"Unknown mode {mode!r}. Use 'features', 'stats', "
+                    "'flow_rules', 'channels', or 'coalesce'."
                 ),
             }
         )
 
-    if mode == "flow_rules":
+    if mode in ("flow_rules", "channels", "coalesce"):
         result = await ssh.run(host, f"ethtool {flag} {quoted}", timeout=30)
     else:
         # Try native JSON output first
@@ -579,6 +754,10 @@ async def get_ethtool_info(
     try:
         if mode == "flow_rules":
             parsed_data = {"rules": parse_ethtool_flow_rules(result.stdout)}
+        elif mode == "channels":
+            parsed_data = parse_ethtool_channels(result.stdout)
+        elif mode == "coalesce":
+            parsed_data = parse_ethtool_coalesce(result.stdout)
         else:
             parsed_data = _parse_ethtool_output(result.stdout, mode)
     except ValueError as exc:
@@ -599,7 +778,7 @@ async def get_ethtool_info(
             rule["partial"] = bool(rule.get("partial")) or not flow_rule_is_verifiable(
                 rule
             )
-    if mode == "flow_rules":
+    if mode in ("flow_rules", "channels", "coalesce"):
         filtered_data = parsed_data
     else:
         filtered_data = _filter_ethtool_data(
@@ -1350,13 +1529,33 @@ async def test_port_connectivity(
         return json.dumps(
             {"error": "UDP requires ports in 1..65535 and a positive timeout."}
         )
-    if protocol == "udp":
+    # Validate test addresses as plain IP literals for BOTH protocols before
+    # any SSH call — the TCP path interpolates them into remote shell
+    # commands, so a non-literal value would alter the command instead of
+    # being rejected (#1365). Scoped IPv6 (fe80::1%<scope>) is rejected even
+    # though ipaddress accepts it: the scope identifier is unconstrained
+    # text and is not needed for test traffic.
+    for label, value in (
+        ("server_test_ip", server_test_ip),
+        ("client_test_ip", client_test_ip),
+    ):
+        if not value:
+            continue
         try:
-            ipaddress.ip_address(server_test_ip)
-            if client_test_ip:
-                ipaddress.ip_address(client_test_ip)
+            parsed = ipaddress.ip_address(value)
         except ValueError:
-            return json.dumps({"error": "UDP test addresses must be IP literals."})
+            return json.dumps(
+                {"error": f"{label} must be an IP literal; got {value!r}."}
+            )
+        if getattr(parsed, "scope_id", None) is not None:
+            return json.dumps(
+                {
+                    "error": (
+                        f"{label} must be an unscoped IP literal; "
+                        f"zone indices are not supported (got {value!r})."
+                    )
+                }
+            )
     ssh = _get_ssh()
 
     async def _test_direction(
@@ -1370,8 +1569,11 @@ async def test_port_connectivity(
             return await _test_udp_connectivity_direction(
                 ssh, listener_ssh, connector_ssh, listen_ip, test_port, timeout, label
             )
+        # listen_ip is validated as an unscoped IP literal at the tool
+        # boundary; quoting keeps it data even if validation ever regresses.
         bg_cmd = (
-            f"nohup nc -l {listen_ip} {test_port} > /dev/null 2>&1 &"
+            f"nohup nc -l {shlex.quote(str(listen_ip))} {test_port} "
+            "> /dev/null 2>&1 &"
             f" echo {_PID_SENTINEL}$!"
         )
         start = await ssh.run(listener_ssh, bg_cmd, timeout=10)
@@ -1385,7 +1587,7 @@ async def test_port_connectivity(
                 "error": "Failed to start nc listener",
             }
         try:
-            test_cmd = f"nc -z -w {timeout} {listen_ip} {test_port}"
+            test_cmd = f"nc -z -w {timeout} {shlex.quote(str(listen_ip))} {test_port}"
             test = await ssh.run(connector_ssh, test_cmd, timeout=timeout + 5)
             return {
                 "direction": label,

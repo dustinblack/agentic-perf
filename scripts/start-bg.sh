@@ -389,6 +389,16 @@ orchestrator_owner_valid() {
     process_matches "$pid" orchestrator
 }
 
+wait_for_valid_orchestrator_owner() {
+    # A replacement orchestrator may hold the lock before it publishes its PID.
+    local deadline=$((SECONDS + 2))
+    while :; do
+        orchestrator_owner_valid "$(orchestrator_pid || true)" && return 0
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 0.05
+    done
+}
+
 supervisor_pid() {
     tr -d '[:space:]' < "$ORCH_SUPERVISOR_PID_FILE" 2>/dev/null || true
 }
@@ -744,6 +754,14 @@ terminate_process() {
                 owner="$(store_lock_pid || true)"
             else
                 owner="$(orchestrator_pid || true)"
+                if ! orchestrator_owner_valid "$owner"; then
+                    wait_for_valid_orchestrator_owner || true
+                    owner="$(orchestrator_pid || true)"
+                fi
+                if orchestrator_owner_valid "$owner" && [ "$owner" != "$pid" ]; then
+                    echo "Replacement orchestrator (PID $owner) took $lock_path while PID $pid was stopping; leaving it running."
+                    return 2
+                fi
             fi
             error "$label PID $pid exited but $lock_path is still held by live PID ${owner:-unknown}; refusing unsafe removal"
             return 1
@@ -762,17 +780,8 @@ terminate_process() {
 }
 
 stop_orchestrator() {
-    local pid=""
-    stop_orchestrator_supervisor || return 1
-    if lock_is_held "$ORCH_LOCK"; then
-        pid="$(orchestrator_pid || true)"
-        orchestrator_owner_valid "$pid" || {
-            error "orchestrator lock is held by an unverifiable process (PID ${pid:-unknown}); refusing to signal it"
-            return 1
-        }
-        echo "Stopping orchestrator (PID $pid; state-store port $STORE_PORT)..."
-        terminate_process "$pid" orchestrator || { error "orchestrator did not release its lock"; return 1; }
-    else
+    local pid="" rc=0 replacements=0
+    if ! lock_is_held "$ORCH_LOCK" && ! lock_is_held "$ORCH_SUPERVISOR_LOCK"; then
         if [ -f "$ORCH_LOCK" ]; then
             clear_lock_metadata "$ORCH_LOCK" || {
                 error "orchestrator lock changed ownership while stopping"
@@ -782,7 +791,43 @@ stop_orchestrator() {
         else
             echo "Orchestrator already stopped."
         fi
+        rm -f "$ORCH_SUPERVISOR_PID_FILE" "$ORCH_SUPERVISOR_STATUS_FILE"
+        return 0
     fi
+    # A supervisor can launch a replacement orchestrator between its own stop
+    # and the orchestrator lock check, so stop both in one bounded loop.
+    while [ "$replacements" -lt 3 ]; do
+        stop_orchestrator_supervisor || return 1
+        if ! lock_is_held "$ORCH_LOCK"; then
+            if [ -f "$ORCH_LOCK" ]; then
+                clear_lock_metadata "$ORCH_LOCK" || {
+                    error "orchestrator lock changed ownership while stopping"
+                    return 1
+                }
+            fi
+            return 0
+        fi
+        pid="$(orchestrator_pid || true)"
+        if ! orchestrator_owner_valid "$pid"; then
+            wait_for_valid_orchestrator_owner || true
+            pid="$(orchestrator_pid || true)"
+        fi
+        if ! orchestrator_owner_valid "$pid"; then
+            error "orchestrator lock is held by an unverifiable process (PID ${pid:-unknown}); refusing to signal it"
+            return 1
+        fi
+        echo "Stopping orchestrator (PID $pid; state-store port $STORE_PORT)..."
+        rc=0
+        terminate_process "$pid" orchestrator || rc=$?
+        case "$rc" in
+            0) return 0 ;;
+            1) error "orchestrator did not release its lock"; return 1 ;;
+            2) replacements=$((replacements + 1)) ;;
+            *) error "orchestrator did not release its lock"; return 1 ;;
+        esac
+    done
+    error "orchestrator lock kept moving to replacement processes; refusing to continue"
+    return 1
 }
 
 stop_store() {
@@ -997,7 +1042,7 @@ start_orchestrator() {
 }
 
 start_orchestrator_supervisor() {
-    local pid="" deadline
+    local pid="" deadline lock_pid
     pid="$(active_supervisor_pid || true)"
     if [ -n "$pid" ]; then
         if [ "$(supervisor_pid)" != "$pid" ]; then
@@ -1018,11 +1063,21 @@ start_orchestrator_supervisor() {
     START_BG_CRASH_LOOP_THRESHOLD="$CRASH_LOOP_THRESHOLD" \
         nohup bash "$SCRIPT_DIR/start-bg.sh" __supervise-orchestrator \
         >> "$ORCH_SUPERVISOR_LOG" 2>&1 &
-    pid=$!
+    local launched=$!
+    pid=$launched
     write_pid_file "$ORCH_SUPERVISOR_PID_FILE" "$pid"
-    deadline=$((SECONDS + 5))
+    # Success requires VERIFIED lock ownership, not just a process that
+    # matches the expected command line (#1399): the supervisor acquires
+    # its lock after launch, and a stop issued in that window sees no held
+    # lock, skips the supervisor, and the late supervisor relaunches an
+    # orchestrator the user believes was stopped.
+    deadline=$((SECONDS + 10))
     while [ "$SECONDS" -lt "$deadline" ]; do
-        supervisor_owner_valid "$pid" && return 0
+        if supervisor_owner_valid "$pid" \
+            && lock_is_held "$ORCH_SUPERVISOR_LOCK" \
+            && [ "$(supervisor_lock_pid || true)" = "$pid" ]; then
+            return 0
+        fi
         process_alive "$pid" || break
         sleep 0.05
     done
@@ -1036,6 +1091,19 @@ start_orchestrator_supervisor() {
         error "orchestrator supervisor lock is held by an unverifiable process; see $ORCH_SUPERVISOR_LOG"
         return 3
     fi
+    # The launched supervisor may still acquire its lock after this point
+    # and relaunch an orchestrator the caller believes failed to start.
+    # Terminate it and wait for the lock to be released before reporting
+    # failure (#1399).
+    if process_alive "$launched" 2>/dev/null; then
+        kill "$launched" 2>/dev/null || true
+        local wait_deadline=$((SECONDS + 5))
+        while [ "$SECONDS" -lt "$wait_deadline" ] && process_alive "$launched"; do
+            sleep 0.05
+        done
+        process_alive "$launched" && kill -9 "$launched" 2>/dev/null || true
+    fi
+    wait_for_lock_release "$ORCH_SUPERVISOR_LOCK" "orchestrator supervisor" || true
     error "orchestrator supervisor failed to start; see $ORCH_SUPERVISOR_LOG"
     rm -f "$ORCH_SUPERVISOR_PID_FILE"
     return 1
@@ -1044,8 +1112,16 @@ start_orchestrator_supervisor() {
 stop_orchestrator_supervisor() {
     local pid="" identity="" deadline
     if ! lock_is_held "$ORCH_SUPERVISOR_LOCK"; then
-        rm -f "$ORCH_SUPERVISOR_PID_FILE" "$ORCH_SUPERVISOR_STATUS_FILE"
-        return 0
+        # A supervisor spawned by a nearly simultaneous start/restart may still
+        # be in its pre-flock startup window; give it a moment to take the lock.
+        deadline=$((SECONDS + 1))
+        while [ "$SECONDS" -lt "$deadline" ] && ! lock_is_held "$ORCH_SUPERVISOR_LOCK"; do
+            sleep 0.05
+        done
+        if ! lock_is_held "$ORCH_SUPERVISOR_LOCK"; then
+            rm -f "$ORCH_SUPERVISOR_PID_FILE" "$ORCH_SUPERVISOR_STATUS_FILE"
+            return 0
+        fi
     fi
     pid="$(supervisor_lock_pid || true)"
     [[ "$pid" =~ ^[0-9]+$ ]] || {

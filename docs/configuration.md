@@ -44,6 +44,27 @@ If `config.json` is malformed or unreadable at dispatch time, the
 orchestrator logs a warning and continues with the last successfully
 loaded configuration.
 
+## Content moderation
+
+The `moderation` section controls the built-in, default-enabled deterministic
+HAP filter. It must be a JSON object and `moderation.enabled` must be a JSON
+boolean:
+
+```json
+{
+  "moderation": {
+    "enabled": true
+  }
+}
+```
+
+The application layer checks chat input, user-role LLM messages, model text,
+and tool-call string payloads. It fails closed on moderator or audit errors.
+Explicitly disabling it logs a startup warning and appears in redacted
+diagnostics, but does not modify provider-native safety. See
+[content moderation](content-moderation.md) for the audit schema, provider
+differences, and limitations.
+
 ### Inspecting the running configuration
 
 Use `python3 cli.py config show` to print a redacted, machine-readable JSON
@@ -110,12 +131,18 @@ query strings, and fragments are rejected. A private-key secret must be usable
 non-interactively; passphrase-protected keys can use the existing SSH agent.
 
 For an anonymously readable token file stored in GitLab, `secret_ref` may use a
-`git-secret+https://gitlab.cee.redhat.com/group/repo.git?ref=branch&path=relative/file`
+`git-secret+https://gitlab.example.com/group/repo.git?ref=branch&path=relative/file`
 pointer. It reads one file through the GitLab API v4 at the host root, over
-verified HTTPS, with no SSH, Git, or `.netrc` credentials. Other Git hosts and
+verified HTTPS, with no SSH, Git, or `.netrc` credentials. Non-GitLab hosts and
 GitLab URL-prefix installations are unsupported. See
 [HTTPS Git file references](secrets.md#https-git-file-references) for limits
 and error handling.
+
+The host of a `git-secret+https` reference must be permitted by this
+installation: set `git_secret_hosts` in the configuration file or the
+`AGENTIC_PERF_GIT_SECRET_HOSTS` environment variable (see
+[secrets](secrets.md)), where the environment variable wins and an empty value
+permits no hosts. No hosts are permitted by default.
 
 Each named Git source refreshes its configured branch when a ticket first
 requests a provider, before its agent starts. A service-only, ticket-specific
