@@ -65,6 +65,13 @@ async def release_lease_for_ticket(
         )
 
 
+# Leases whose unknown-ticket skip has already been reported. A
+# foreign deployment's lease persists across sweep cycles, so logging
+# every cycle would be spam; one WARNING per lease keeps the skip
+# observable without noise.
+_reported_unknown_skips: set[str] = set()
+
+
 async def sweep_orphaned_leases(
     store_url: str,
     auth_headers: dict[str, str] | None = None,
@@ -134,6 +141,11 @@ async def sweep_orphaned_leases(
         if not to_release:
             return
 
+        # Foreign leases come and go; prune the skip-report set so it
+        # tracks only names still present (bounded memory, and a recycled
+        # name gets reported again rather than being silenced forever).
+        _reported_unknown_skips.intersection_update({name for name, _ in to_release})
+
         failures: list[str] = []
         # Check ticket statuses in batch.
         async with AuditedAsyncHTTPClient(
@@ -143,7 +155,23 @@ async def sweep_orphaned_leases(
                 try:
                     r = await client.get(f"{store_url}/api/v1/tickets/{ticket_id}")
                     if r.status_code == 404:
-                        status = "closed"
+                        # Staging and production serve the same
+                        # Jumpstarter leases (one client identity, two
+                        # ticket stores) and sweep on the same host.
+                        # A lease whose ticket is unknown to this store
+                        # belongs to the other deployment; it must not be
+                        # deleted as an orphan here. Report the skip once
+                        # per lease so an unintended leak stays observable.
+                        if lease_name not in _reported_unknown_skips:
+                            _reported_unknown_skips.add(lease_name)
+                            logger.warning(
+                                "[lease-sweep] Skipping %s: ticket %s is "
+                                "unknown to this store (another "
+                                "deployment's lease); not releasing",
+                                lease_name,
+                                ticket_id,
+                            )
+                        continue
                     elif r.status_code == 200:
                         status = r.json().get("status", "")
                     else:
